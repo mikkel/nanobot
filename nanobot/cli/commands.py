@@ -425,75 +425,103 @@ def channels_status():
 
 
 def _get_bridge_dir() -> Path:
-    """Get the bridge directory, setting it up if needed."""
+    """Build the installed bridge inputs once, without disturbing an active bridge."""
+    import hashlib
+    import os
     import shutil
     import subprocess
-    
-    # User's bridge location
-    user_bridge = Path.home() / ".nanobot" / "bridge"
-    
-    # Check if already built
-    if (user_bridge / "dist" / "index.js").exists():
-        return user_bridge
-    
-    # Check for npm
-    if not shutil.which("npm"):
-        console.print("[red]npm not found. Please install Node.js >= 18.[/red]")
+    from sysconfig import get_platform
+    from tempfile import TemporaryDirectory
+
+    from filelock import FileLock
+
+    package_dir = Path(__file__).resolve().parents[1]
+    for source in (package_dir / "bridge", package_dir.parent / "bridge"):
+        if (source / "package.json").is_file() and (source / "package-lock.json").is_file():
+            break
+    else:
+        console.print("[red]Packaged bridge source or lockfile is missing.[/red]")
         raise typer.Exit(1)
-    
-    # Find source bridge: first check package data, then source dir
-    pkg_bridge = Path(__file__).parent.parent / "bridge"  # nanobot/bridge (installed)
-    src_bridge = Path(__file__).parent.parent.parent / "bridge"  # repo root/bridge (dev)
-    
-    source = None
-    if (pkg_bridge / "package.json").exists():
-        source = pkg_bridge
-    elif (src_bridge / "package.json").exists():
-        source = src_bridge
-    
-    if not source:
-        console.print("[red]Bridge source not found.[/red]")
-        console.print("Try reinstalling: pip install --force-reinstall nanobot")
-        raise typer.Exit(1)
-    
-    console.print(f"{__logo__} Setting up bridge...")
-    
-    # Copy to user directory
-    user_bridge.parent.mkdir(parents=True, exist_ok=True)
-    if user_bridge.exists():
-        shutil.rmtree(user_bridge)
-    shutil.copytree(source, user_bridge, ignore=shutil.ignore_patterns("node_modules", "dist"))
-    
-    # Install and build
-    try:
-        console.print("  Installing dependencies...")
-        subprocess.run(["npm", "ci"], cwd=user_bridge, check=True, capture_output=True)
-        
-        console.print("  Building...")
-        subprocess.run(["npm", "run", "build"], cwd=user_bridge, check=True, capture_output=True)
-        
-        console.print("[green]✓[/green] Bridge ready\n")
-    except subprocess.CalledProcessError as e:
-        console.print(f"[red]Build failed: {e}[/red]")
-        if e.stderr:
-            console.print(f"[dim]{e.stderr.decode()[:500]}[/dim]")
-        raise typer.Exit(1)
-    
-    return user_bridge
+
+    # Hash the same source files we copy. Build output and local dependencies
+    # from a development checkout must not affect the cache or enter the build.
+    inputs = {}
+    for directory, subdirs, names in os.walk(source):
+        subdirs[:] = [name for name in subdirs if name not in {"node_modules", "dist", ".git"}]
+        for name in names:
+            path = Path(directory, name)
+            inputs[path.relative_to(source)] = (path.read_bytes(), path.stat().st_mode & 0o777)
+    digest = hashlib.sha256(get_platform().encode() + b"\0")
+    for relative, (data, mode) in sorted(inputs.items()):
+        digest.update(relative.as_posix().encode() + b"\0")
+        digest.update(mode.to_bytes(2, "big"))
+        digest.update(hashlib.sha256(data).digest())
+
+    cache = Path.home() / ".nanobot" / "bridge-builds"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    bridge = cache / digest.hexdigest()
+    with FileLock(cache / f"{bridge.name}.lock"):
+        if (bridge / "dist" / "index.js").is_file() and (bridge / "node_modules").is_dir():
+            return bridge
+        if not shutil.which("npm"):
+            console.print("[red]npm is required to build the packaged WhatsApp bridge.[/red]")
+            raise typer.Exit(1)
+
+        console.print(f"{__logo__} Setting up bridge...")
+        with TemporaryDirectory(prefix=".building-", dir=cache) as tmp:
+            stage = Path(tmp) / "bridge"
+            stage.mkdir()
+            for relative, (data, mode) in inputs.items():
+                target = stage / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                target.chmod(mode)
+            try:
+                subprocess.run(["npm", "ci"], cwd=stage, check=True, capture_output=True)
+                subprocess.run(["npm", "run", "build"], cwd=stage, check=True, capture_output=True)
+            except subprocess.CalledProcessError as error:
+                console.print(f"[red]Bridge build failed: {error}[/red]")
+                if error.stderr:
+                    console.print(error.stderr.decode(errors="replace")[:500], markup=False)
+                raise typer.Exit(1) from error
+            if not (stage / "dist" / "index.js").is_file():
+                console.print("[red]Bridge build did not produce dist/index.js.[/red]")
+                raise typer.Exit(1)
+
+            # A complete build can be published with one same-filesystem rename.
+            # Other versions, the legacy bridge and WhatsApp credentials stay in place.
+            previous = Path(tmp) / "incomplete"
+            if bridge.exists():
+                bridge.rename(previous)
+            try:
+                stage.rename(bridge)
+            except OSError:
+                if previous.exists():
+                    previous.rename(bridge)
+                raise
+
+    console.print("[green]✓[/green] Bridge ready")
+    return bridge
 
 
 @channels_app.command("login")
 def channels_login():
     """Link device via QR code."""
+    import os
     import subprocess
-    
+
     bridge_dir = _get_bridge_dir()
+    env = os.environ.copy()
+    # Relative AUTH_DIR historically resolved against ~/.nanobot/bridge.
+    auth_dir = env.get("AUTH_DIR")
+    if auth_dir and not Path(auth_dir).is_absolute():
+        env["AUTH_DIR"] = str(Path.home() / ".nanobot" / "bridge" / auth_dir)
     
     console.print(f"{__logo__} Starting bridge...")
     console.print("Scan the QR code to connect.\n")
     
     try:
-        subprocess.run(["npm", "start"], cwd=bridge_dir, check=True)
+        subprocess.run(["npm", "start"], cwd=bridge_dir, check=True, env=env)
     except subprocess.CalledProcessError as e:
         console.print(f"[red]Bridge failed: {e}[/red]")
     except FileNotFoundError:
