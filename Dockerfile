@@ -18,7 +18,7 @@ COPY nanobot/ nanobot/
 COPY bridge/ bridge/
 RUN uv pip install --system --no-cache .
 WORKDIR /app/bridge
-RUN npm install && npm run build
+RUN npm ci && npm run build
 WORKDIR /app
 RUN mkdir -p /root/.nanobot
 EXPOSE 18790
